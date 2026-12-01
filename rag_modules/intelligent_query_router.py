@@ -13,6 +13,8 @@ from enum import Enum
 
 from langchain_core.documents import Document
 
+from .concurrency import get_global_executor
+
 logger = logging.getLogger(__name__)
 
 class SearchStrategy(Enum):
@@ -208,7 +210,6 @@ class IntelligentQueryRouter:
         组合搜索策略：并行执行传统检索和图RAG检索
         """
         import concurrent.futures
-        import threading
 
         # 分配结果数量
         traditional_k = max(1, top_k // 2)
@@ -236,13 +237,13 @@ class IntelligentQueryRouter:
                 logger.error(f"图RAG检索失败: {e}")
                 graph_docs = []
 
-        # 使用线程池并行执行
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            future_traditional = executor.submit(traditional_search)
-            future_graph = executor.submit(graph_search)
+        # 使用全局线程池并行执行（避免每请求新建线程池）
+        executor = get_global_executor()
+        future_traditional = executor.submit(traditional_search)
+        future_graph = executor.submit(graph_search)
 
-            # 等待两个检索完成
-            concurrent.futures.wait([future_traditional, future_graph], timeout=30)
+        # 等待两个检索完成
+        concurrent.futures.wait([future_traditional, future_graph], timeout=30)
 
         # 合并和去重
         combined_docs = []
