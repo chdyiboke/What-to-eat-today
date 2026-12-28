@@ -1,331 +1,294 @@
 """
-Web服务处理模块
-负责处理Web API和静态文件服务
+Web 服务处理模块（FastAPI + asyncio 版本）
+
+将阻塞的同步 RAG 链路（LLM 调用、Embedding、Neo4j、Milvus）通过全局线程池
+run_in_executor 卸载，避免阻塞 asyncio 事件循环；SSE 流式用「后台线程 + asyncio.Queue」
+桥接同步生成器，实现异步流式输出。
 """
 
-import logging
+import asyncio
 import json
-import time
-import concurrent.futures
+import logging
 from datetime import datetime
-from typing import Dict, Any, Optional
+from functools import partial
+from typing import Any, Dict
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from .concurrency import get_global_executor
 
 logger = logging.getLogger(__name__)
 
+# SSE 流结束哨兵
+_STREAM_END = object()
+
+
+class _StreamError:
+    """流式过程中的异常封装，用于在事件循环与工作线程间传递错误。"""
+
+    def __init__(self, message: str):
+        self.message = message
+
+
 class WebServiceHandler:
-    """
-    Web服务处理器
-    
-    功能：
-    1. API路由处理
-    2. 静态文件服务
-    3. 错误处理
-    4. 响应格式化
-    """
-    
+    """Web 服务处理器（FastAPI 版）"""
+
     def __init__(self, rag_system):
-        """初始化Web服务处理器"""
         self.rag_system = rag_system
-        self.app = None
-    
-    def setup_flask_app(self):
-        """设置Flask应用和路由"""
-        try:
-            from flask import Flask, request, jsonify, Response
-            from flask_cors import CORS
-            
-            self.app = Flask(__name__)
-            CORS(self.app)
-            
-            # 设置路由
-            self._setup_routes()
-            
-            return self.app
-            
-        except ImportError as e:
-            logger.error(f"Flask导入失败: {e}")
-            return None
-    
-    def _setup_routes(self):
-        """设置所有API路由"""
-        from flask import request, jsonify, Response, send_from_directory
-        
-        @self.app.route('/')
-        def serve_index():
-            """提供主页"""
-            return self._serve_static_file('index.html')
-        
-        @self.app.route('/<path:filename>')
-        def serve_static(filename):
-            """提供静态文件服务"""
-            return self._serve_static_file(filename)
-        
-        @self.app.route('/health', methods=['GET'])
-        def health_check():
-            """健康检查端点"""
-            return jsonify({
+
+    # ---------- 应用构建 ----------
+
+    def setup_app(self):
+        """构建并返回 FastAPI 应用。"""
+        app = FastAPI(
+            title="今天吃什么 - AI 美食推荐助手",
+            version="2.0.0",
+            description="基于图 RAG + 向量检索的智能烹饪问答服务（FastAPI + asyncio）",
+        )
+
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+        self._setup_routes(app)
+        return app
+
+    def _setup_routes(self, app):
+        """注册所有 API 路由。"""
+
+        @app.get("/")
+        async def root():
+            return {
+                "service": "今天吃什么 - AI 美食推荐助手",
+                "docs": "/docs",
+                "health": "/health",
+            }
+
+        @app.get("/health")
+        async def health():
+            return {
                 "status": "healthy",
                 "timestamp": str(datetime.now()),
-                "service": "RAG System"
-            })
-        
-        @self.app.route('/api/chat', methods=['POST'])
-        def chat():
-            """聊天API - 普通响应"""
-            return self._handle_chat_request()
-        
-        @self.app.route('/api/chat/stream', methods=['POST'])
-        def chat_stream():
-            """聊天API - 流式响应"""
-            return self._handle_stream_request()
-        
-        @self.app.route('/api/recipes/recommendations', methods=['POST'])
-        def get_recommendations():
-            """获取菜谱推荐"""
-            return self._handle_recommendations_request()
-        
-        @self.app.route('/api/recipes/<recipe_id>', methods=['GET'])
-        def get_recipe_detail(recipe_id):
-            """获取菜谱详情"""
-            return self._handle_recipe_detail_request(recipe_id)
-        
-        @self.app.route('/api/stats', methods=['GET'])
-        def get_stats():
-            """获取系统统计信息"""
-            return self._handle_stats_request()
-    
-    def _serve_static_file(self, filename):
-        """提供静态文件服务"""
-        import os
-        from flask import send_from_directory
-        
-        # 安全检查，防止路径遍历攻击
-        if '..' in filename or filename.startswith('/'):
-            return "Forbidden", 403
-        
-        # 前端文件路径
-        frontend_path = os.path.join(os.getcwd(), 'frontend', 'dist')
-        
-        try:
-            if filename == 'index.html' or filename == '':
-                return send_from_directory(frontend_path, 'index.html')
-            else:
-                return send_from_directory(frontend_path, filename)
-        except FileNotFoundError:
-            # 如果文件不存在，返回index.html（用于SPA路由）
-            return send_from_directory(frontend_path, 'index.html')
-    
-    def _handle_chat_request(self):
-        """处理普通聊天请求"""
-        from flask import request, jsonify
-        
-        try:
-            data = request.get_json()
-            query = data.get('message', '')
-            session_id = data.get('session_id', '')
-            
-            if not query:
-                return jsonify({"error": "消息不能为空"}), 400
-            
-            # 🚀 并行执行缓存检查和预处理
-            cached_response = None
-            enhanced_query = query
-            
-            def check_cache():
-                nonlocal cached_response
-                cached_response = self.rag_system.cache_manager.check_semantic_cache(query, session_id)
-            
-            def prepare_query():
-                nonlocal enhanced_query
-                enhanced_query = self.rag_system.cache_manager.get_context_for_query(session_id, query)
-            
-            # 并行执行缓存检查和查询预处理
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                future_cache = executor.submit(check_cache)
-                future_query = executor.submit(prepare_query)
-                
-                # 等待缓存检查完成
-                concurrent.futures.wait([future_cache], timeout=1)
-                
-                if cached_response:
-                    # 缓存命中，取消查询预处理
-                    future_query.cancel()
-                    self.rag_system.cache_manager.add_to_context(session_id, query, cached_response)
-                    return jsonify({
-                        "response": cached_response,
-                        "query": query,
-                        "session_id": session_id,
-                        "timestamp": str(datetime.now()),
-                        "from_cache": True
-                    })
-                
-                # 缓存未命中，等待查询预处理完成
-                concurrent.futures.wait([future_query], timeout=2)
-            
-            # 缓存未命中，执行完整的RAG流程
-            documents, analysis = self.rag_system.query_router.route_query(
-                query=enhanced_query,
-                top_k=self.rag_system.config.top_k
-            )
-            # 使用生成模块生成最终答案
-            response = self.rag_system.generation_module.generate_adaptive_answer(enhanced_query, documents)
-            
-            # 将结果添加到会话缓存和上下文
-            self.rag_system.cache_manager.add_to_semantic_cache(query, response, session_id)
-            self.rag_system.cache_manager.add_to_context(session_id, query, response)
-            
-            return jsonify({
-                "response": response,
-                "query": query,
-                "timestamp": str(datetime.now())
-            })
-            
-        except Exception as e:
-            logger.error(f"Chat API错误: {e}")
-            return jsonify({"error": str(e)}), 500
-    
-    def _handle_stream_request(self):
-        """处理流式聊天请求"""
-        from flask import request, Response
-        
-        try:
-            data = request.get_json()
-            query = data.get('message', '')
-            session_id = data.get('session_id', '')
-            
-            if not query:
-                return jsonify({"error": "消息不能为空"}), 400
-            
-            def generate():
-                try:
-                    # 🚀 并行执行缓存检查和预处理
-                    cached_response = None
-                    enhanced_query = query
-                    
-                    def check_cache():
-                        nonlocal cached_response
-                        cached_response = self.rag_system.cache_manager.check_semantic_cache(query, session_id)
-                    
-                    def prepare_query():
-                        nonlocal enhanced_query
-                        enhanced_query = self.rag_system.cache_manager.get_context_for_query(session_id, query)
-                    
-                    # 并行执行缓存检查和查询预处理
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                        future_cache = executor.submit(check_cache)
-                        future_query = executor.submit(prepare_query)
-                        
-                        # 等待缓存检查完成
-                        concurrent.futures.wait([future_cache], timeout=1)
-                        
-                        if cached_response:
-                            # 缓存命中，快速返回
-                            future_query.cancel()
-                            self.rag_system.cache_manager.add_to_context(session_id, query, cached_response)
-                            chunk_size = 3
-                            for i in range(0, len(cached_response), chunk_size):
-                                chunk = cached_response[i:i+chunk_size]
-                                data_obj = {"chunk": chunk, "from_cache": True}
-                                yield f"data: {json.dumps(data_obj)}\n\n"
-                                time.sleep(0.02)  # 更快的流式响应
-                            yield f"data: [DONE]\n\n"
-                            return
-                        
-                        # 缓存未命中，等待查询预处理完成
-                        concurrent.futures.wait([future_query], timeout=2)
-                    
-                    # 缓存未命中，执行完整的RAG流程
-                    documents, analysis = self.rag_system.query_router.route_query(
-                        query=enhanced_query,
-                        top_k=self.rag_system.config.top_k
-                    )
-                    
-                    # 流式生成答案
-                    full_response = ""
-                    for chunk in self.rag_system.generation_module.generate_adaptive_answer_stream(enhanced_query, documents):
-                        full_response += chunk
-                        data_obj = {"chunk": chunk}
-                        yield f"data: {json.dumps(data_obj)}\n\n"
-                    
-                    # 将完整结果添加到会话缓存和上下文
-                    self.rag_system.cache_manager.add_to_semantic_cache(query, full_response, session_id)
-                    self.rag_system.cache_manager.add_to_context(session_id, query, full_response)
-                    
-                    # 发送结束标记
-                    yield f"data: [DONE]\n\n"
-                
-                except Exception as e:
-                    logger.error(f"Stream API错误: {e}")
-                    error_msg = f"抱歉，处理您的问题时出现错误：{str(e)}"
-                    data_obj = {"chunk": error_msg}
-                    yield f"data: {json.dumps(data_obj)}\n\n"
-                    yield f"data: [DONE]\n\n"
-            
-            response = Response(generate(), mimetype='text/event-stream')
-            response.headers['Cache-Control'] = 'no-cache'
-            response.headers['Connection'] = 'keep-alive'
-            response.headers['Access-Control-Allow-Origin'] = '*'
-            return response
-            
-        except Exception as e:
-            logger.error(f"Stream API错误: {e}")
-            return jsonify({"error": str(e)}), 500
-    
-    def _handle_recommendations_request(self):
-        """处理菜谱推荐请求"""
-        from flask import request, jsonify
-        
-        try:
-            data = request.get_json() or {}
-            preferences = data.get('preferences', {})
-            
-            # 获取推荐菜谱
-            recipes = self.rag_system.recipe_manager.get_random_recipes_with_images(limit=3)
-            
-            return jsonify({
-                "success": True,
-                "data": recipes,
-                "message": "推荐获取成功"
-            })
-            
-        except Exception as e:
-            logger.error(f"推荐API错误: {e}")
-            return jsonify({"error": str(e)}), 500
-    
-    def _handle_recipe_detail_request(self, recipe_id):
-        """处理菜谱详情请求"""
-        from flask import jsonify
-        
-        try:
-            recipe = self.rag_system.recipe_manager.get_recipe_by_id(recipe_id)
-            if recipe:
-                return jsonify({
-                    "success": True,
-                    "data": recipe
-                })
-            else:
-                return jsonify({"error": "菜谱不存在"}), 404
-                
-        except Exception as e:
-            logger.error(f"菜谱详情API错误: {e}")
-            return jsonify({"error": str(e)}), 500
-    
-    def _handle_stats_request(self):
-        """处理统计信息请求"""
-        from flask import jsonify
-        
-        try:
-            # 获取系统统计信息
-            stats = {
-                "cache_stats": self.rag_system.cache_manager.get_session_stats(),
-                "route_stats": self.rag_system.query_router.get_route_statistics(),
-                "system_info": {
-                    "timestamp": str(datetime.now()),
-                    "status": "running"
-                }
+                "service": "RAG System",
             }
-            return jsonify(stats)
-            
-        except Exception as e:
-            logger.error(f"统计API错误: {e}")
-            return jsonify({"error": str(e)}), 500
+
+        @app.get("/api/health")
+        async def api_health():
+            return {
+                "status": "healthy",
+                "timestamp": str(datetime.now()),
+                "service": "RAG System",
+            }
+
+        @app.post("/api/chat")
+        async def chat(request: Request):
+            return await self._handle_chat_request(request)
+
+        @app.post("/api/chat/stream")
+        async def chat_stream(request: Request):
+            return await self._handle_stream_request(request)
+
+        @app.post("/api/recipes/recommendations")
+        async def get_recommendations(request: Request):
+            return await self._handle_recommendations_request(request)
+
+        @app.get("/api/recipes/{recipe_id}")
+        async def get_recipe_detail(recipe_id: str):
+            return await self._handle_recipe_detail_request(recipe_id)
+
+        @app.get("/api/stats")
+        async def get_stats():
+            return await self._handle_stats_request()
+
+    # ---------- 工具方法 ----------
+
+    async def _run_in_executor(self, func, *args, **kwargs):
+        """把阻塞的同步调用卸载到全局线程池执行，不阻塞事件循环。"""
+        loop = asyncio.get_running_loop()
+        executor = get_global_executor()
+        call = partial(func, *args, **kwargs)
+        return await loop.run_in_executor(executor, call)
+
+    @staticmethod
+    def _sse(obj: Any) -> str:
+        """把对象封装为 SSE data 帧。"""
+        return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+    @staticmethod
+    async def _parse_json(request: Request) -> Dict[str, Any]:
+        """安全解析请求 JSON。"""
+        try:
+            return await request.json()
+        except Exception:
+            return {}
+
+    # ---------- 同步业务方法（在线程池中执行） ----------
+
+    def _run_full_rag(self, enhanced_query: str, original_query: str, session_id: str) -> str:
+        """完整 RAG 流程：路由 -> 检索 -> 生成 -> 写缓存。"""
+        cache_manager = self.rag_system.cache_manager
+        documents, _ = self.rag_system.query_router.route_query(
+            query=enhanced_query,
+            top_k=self.rag_system.config.top_k,
+        )
+        response = self.rag_system.generation_module.generate_adaptive_answer(
+            enhanced_query, documents
+        )
+        cache_manager.add_to_semantic_cache(original_query, response, session_id)
+        cache_manager.add_to_context(session_id, original_query, response)
+        return response
+
+    # ---------- 请求处理 ----------
+
+    async def _handle_chat_request(self, request):
+        """普通聊天接口（非流式）。"""
+        data = await self._parse_json(request)
+        query = data.get("message", "")
+        session_id = data.get("session_id", "")
+
+        if not query:
+            return JSONResponse({"error": "消息不能为空"}, status_code=400)
+
+        cache_manager = self.rag_system.cache_manager
+
+        # 1. 缓存检查（阻塞：Embedding 计算，卸载到线程池）
+        cached_response = await self._run_in_executor(
+            cache_manager.check_semantic_cache, query, session_id
+        )
+        if cached_response:
+            cache_manager.add_to_context(session_id, query, cached_response)
+            return {
+                "response": cached_response,
+                "query": query,
+                "session_id": session_id,
+                "timestamp": str(datetime.now()),
+                "from_cache": True,
+            }
+
+        # 2. 上下文增强（纯字符串拼接，快速，同步执行）
+        enhanced_query = cache_manager.get_context_for_query(session_id, query)
+
+        # 3. 完整 RAG 流程（阻塞，卸载到线程池）
+        response = await self._run_in_executor(
+            self._run_full_rag, enhanced_query, query, session_id
+        )
+
+        return {
+            "response": response,
+            "query": query,
+            "timestamp": str(datetime.now()),
+        }
+
+    async def _handle_stream_request(self, request):
+        """流式聊天接口（SSE）。"""
+        data = await self._parse_json(request)
+        query = data.get("message", "")
+        session_id = data.get("session_id", "")
+
+        if not query:
+            return JSONResponse({"error": "消息不能为空"}, status_code=400)
+
+        return StreamingResponse(
+            self._stream_chunks(query, session_id),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def _stream_chunks(self, query: str, session_id: str):
+        """异步生成器：把同步 RAG + 流式生成桥接为 SSE 流。"""
+        cache_manager = self.rag_system.cache_manager
+
+        # 1. 缓存检查
+        cached_response = await self._run_in_executor(
+            cache_manager.check_semantic_cache, query, session_id
+        )
+        if cached_response:
+            cache_manager.add_to_context(session_id, query, cached_response)
+            chunk_size = 3
+            for i in range(0, len(cached_response), chunk_size):
+                chunk = cached_response[i:i + chunk_size]
+                yield self._sse({"chunk": chunk, "from_cache": True})
+                await asyncio.sleep(0.02)
+            yield "data: [DONE]\n\n"
+            return
+
+        # 2. 缓存未命中：后台线程跑完整 RAG + 流式生成，通过队列回传
+        enhanced_query = cache_manager.get_context_for_query(session_id, query)
+        loop = asyncio.get_running_loop()
+        executor = get_global_executor()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def producer():
+            full_parts = []
+            try:
+                documents, _ = self.rag_system.query_router.route_query(
+                    query=enhanced_query,
+                    top_k=self.rag_system.config.top_k,
+                )
+                for chunk in self.rag_system.generation_module.generate_adaptive_answer_stream(
+                    enhanced_query, documents
+                ):
+                    full_parts.append(chunk)
+                    loop.call_soon_threadsafe(queue.put_nowait, chunk)
+                full_response = "".join(full_parts)
+                cache_manager.add_to_semantic_cache(query, full_response, session_id)
+                cache_manager.add_to_context(session_id, query, full_response)
+            except Exception as e:
+                logger.error("Stream API错误: %s", e)
+                loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    _StreamError(f"抱歉，处理您的问题时出现错误：{e}"),
+                )
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, _STREAM_END)
+
+        executor.submit(producer)
+
+        while True:
+            item = await queue.get()
+            if item is _STREAM_END:
+                break
+            if isinstance(item, _StreamError):
+                yield self._sse({"chunk": item.message})
+                continue
+            yield self._sse({"chunk": item})
+
+        yield "data: [DONE]\n\n"
+
+    async def _handle_recommendations_request(self, request):
+        """菜谱推荐接口。"""
+        await self._parse_json(request)  # 解析但不依赖请求体
+        recipes = await self._run_in_executor(
+            self.rag_system.recipe_manager.get_random_recipes_with_images, 3
+        )
+        return {"success": True, "data": recipes, "message": "推荐获取成功"}
+
+    async def _handle_recipe_detail_request(self, recipe_id: str):
+        """菜谱详情接口。"""
+        recipe = await self._run_in_executor(
+            self.rag_system.recipe_manager.get_recipe_by_id, recipe_id
+        )
+        if recipe:
+            return {"success": True, "data": recipe}
+        return JSONResponse({"error": "菜谱不存在"}, status_code=404)
+
+    async def _handle_stats_request(self):
+        """系统统计接口。"""
+        return {
+            "cache_stats": self.rag_system.cache_manager.get_session_stats(),
+            "route_stats": self.rag_system.query_router.get_route_statistics(),
+            "system_info": {
+                "timestamp": str(datetime.now()),
+                "status": "running",
+            },
+        }

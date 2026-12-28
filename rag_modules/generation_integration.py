@@ -22,7 +22,7 @@ class GenerationIntegrationModule:
         self.model_name = model_name
         self.temperature = temperature
         self.max_tokens = max_tokens
-        
+
         # 统一的LLM客户端配置（支持所有兼容OpenAI格式的供应商）
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -30,10 +30,16 @@ class GenerationIntegrationModule:
 
         self.base_url = os.getenv("OPENAI_BASE_URL", "https://api.moonshot.cn/v1")
 
-        self.client = OpenAI(
-            api_key=api_key,
-            base_url=self.base_url
-        )
+        # 用 langsmith 包装 OpenAI 客户端，自动把每次 LLM 调用上报到 LangSmith
+        # 前提：LANGCHAIN_TRACING_V2=true + LANGCHAIN_API_KEY 已设置
+        base_client = OpenAI(api_key=api_key, base_url=self.base_url)
+        try:
+            from langsmith.wrappers import wrap_openai
+            self.client = wrap_openai(base_client)
+            logger.info("LangSmith OpenAI 包装器已启用")
+        except ImportError:
+            logger.warning("langsmith 未安装，LLM 调用不会上报到 LangSmith（pip install langsmith）")
+            self.client = base_client
 
         logger.info(f"生成模块初始化完成，模型: {model_name}, API地址: {self.base_url}")
 

@@ -13,6 +13,7 @@ from langchain_core.documents import Document
 from langchain_community.retrievers import BM25Retriever
 from neo4j import GraphDatabase
 from .graph_indexing import GraphIndexingModule
+from .concurrency import get_global_executor
 
 logger = logging.getLogger(__name__)
 
@@ -572,13 +573,13 @@ class HybridRetrievalModule:
                 logger.error(f"向量检索失败: {e}")
                 vector_docs = []
 
-        # 使用线程池并行执行
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            future_dual = executor.submit(dual_search)
-            future_vector = executor.submit(vector_search)
+        # 使用全局线程池并行执行（避免每请求新建线程池）
+        executor = get_global_executor()
+        future_dual = executor.submit(dual_search)
+        future_vector = executor.submit(vector_search)
 
-            # 等待检索完成
-            concurrent.futures.wait([future_dual, future_vector], timeout=20)
+        # 等待检索完成
+        concurrent.futures.wait([future_dual, future_vector], timeout=20)
 
         # 3. Round-robin轮询合并
         merged_docs = []

@@ -29,6 +29,9 @@ class GraphRAGConfig:
     # 检索配置（LightRAG Round-robin策略）
     top_k: int = 5
 
+    # 并发配置（全局线程池大小）
+    worker_threads: int = int(os.getenv("RAG_WORKER_THREADS", "16"))
+
     # 生成配置
     temperature: float = 0.1
     max_tokens: int = 2048
@@ -62,6 +65,7 @@ class GraphRAGConfig:
             'embedding_model': self.embedding_model,
             'llm_model': self.llm_model,
             'top_k': self.top_k,
+            'worker_threads': self.worker_threads,
 
             'temperature': self.temperature,
             'max_tokens': self.max_tokens,

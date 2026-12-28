@@ -20,6 +20,11 @@ COPY postcss.config.js ./
 COPY src ./src
 COPY public ./public
 
+# 后端服务地址：构建时注入到 next.config.js 的 rewrites
+# 默认指向同网络下的 backend 服务
+ARG BACKEND_URL=http://backend:8000
+ENV BACKEND_URL=$BACKEND_URL
+
 # 构建应用
 RUN npm run build
 

@@ -34,6 +34,7 @@ from rag_modules.intelligent_query_router import IntelligentQueryRouter, QueryAn
 from rag_modules.session_cache_manager import SessionCacheManager
 from rag_modules.web_service_handler import WebServiceHandler
 from rag_modules.recipe_recommendation import RecipeRecommendationManager
+from rag_modules.concurrency import get_global_executor, shutdown_global_executor
 
 
 class AdvancedGraphRAGSystem:
@@ -72,6 +73,9 @@ class AdvancedGraphRAGSystem:
         logger.info("启动高级图RAG系统...")
         
         try:
+            # 0. 初始化全局线程池（FastAPI async 用于卸载阻塞 I/O）
+            get_global_executor(max_workers=self.config.worker_threads)
+
             # 1. 数据准备模块
             print("初始化数据准备模块...")
             self.data_module = GraphDataPreparationModule(
@@ -337,10 +341,12 @@ class AdvancedGraphRAGSystem:
             return
 
         try:
-            # 使用Web服务处理器设置Flask应用
-            app = self.web_handler.setup_flask_app()
+            import uvicorn
+
+            # 使用Web服务处理器设置FastAPI应用
+            app = self.web_handler.setup_app()
             if not app:
-                print("❌ Flask应用初始化失败")
+                print("❌ FastAPI应用初始化失败")
                 return
 
             print("🚀 启动Web服务...")
@@ -352,8 +358,8 @@ class AdvancedGraphRAGSystem:
             print(f"📈 统计信息: http://localhost:8000/api/stats")
             print("=" * 50)
 
-            # 启动Flask应用
-            app.run(host='0.0.0.0', port=8000, debug=False)
+            # 启动FastAPI应用（uvicorn，ASGI + asyncio）
+            uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
 
         except Exception as e:
             logger.error(f"Web服务启动失败: {e}")
@@ -369,6 +375,8 @@ class AdvancedGraphRAGSystem:
             self.graph_rag_retrieval.close()
         if self.index_module:
             self.index_module.close()
+        # 关闭全局线程池
+        shutdown_global_executor()
 
 def main():
     """主函数"""
