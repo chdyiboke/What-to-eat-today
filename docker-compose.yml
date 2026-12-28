@@ -139,6 +139,17 @@ services:
       # 统一API配置
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.moonshot.cn/v1}
+      # LangSmith 追踪
+      - LANGCHAIN_TRACING_V2=${LANGCHAIN_TRACING_V2:-false}
+      - LANGSMITH_TRACING_V2=${LANGSMITH_TRACING_V2:-false}
+      - LANGCHAIN_ENDPOINT=${LANGCHAIN_ENDPOINT:-}
+      - LANGSMITH_ENDPOINT=${LANGSMITH_ENDPOINT:-}
+      - LANGCHAIN_API_KEY=${LANGCHAIN_API_KEY:-}
+      - LANGSMITH_API_KEY=${LANGSMITH_API_KEY:-}
+      - LANGCHAIN_PROJECT=${LANGCHAIN_PROJECT:-default}
+      # 显式置空，防止镜像内 .env 残留的 agent 寻址变量与 project 冲突
+      - LANGSMITH_AGENT_ID=
+      - LANGSMITH_AGENT_ENVIRONMENT=
     ports:
       - "8000:8000"
     volumes:

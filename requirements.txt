@@ -27,6 +27,9 @@ accelerate>=0.20.0
 # LLM API
 openai>=1.86.0,<2.0.0
 
+# LangSmith 追踪
+langsmith>=0.3.42
+
 # 文本处理
 tiktoken>=0.4.0
 
